@@ -26,7 +26,7 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-# shellcheck source=./helpers.sh
+# shellcheck source=scripts/helpers.sh
 . "$SCRIPT_DIR/helpers.sh"
 
 # --- single-instance guard --------------------------------------------------
@@ -72,7 +72,18 @@ acquire_lock() {
 if ! acquire_lock; then
   exit 0
 fi
-cleanup() { rm -rf "$LOCKDIR" "$STATEFILE" "$STATEFILE.new" 2>/dev/null; }
+# Defense-in-depth, not a fix for a reproduced failure: verify the pid file
+# still names THIS process before deleting anything. As written, a losing
+# acquire_lock() call already exits before this trap is ever installed
+# (mkdir's atomicity plus the ordering above means only the actual winner
+# reaches this line), so a still-alive OTHER daemon deleting a NEWER one's
+# freshly-reclaimed lock isn't reachable through the paths this script
+# takes. The check costs one `cat` and stays correct even if that invariant
+# ever changes.
+cleanup() {
+  [ "$(cat "$LOCKDIR/pid" 2>/dev/null)" = "$$" ] || return 0
+  rm -rf "$LOCKDIR" "$STATEFILE" "$STATEFILE.new" 2>/dev/null
+}
 trap cleanup EXIT
 # A bare `trap cleanup INT TERM` would run cleanup but NOT stop the script —
 # bash resumes after the handler unless it exits explicitly, which would
@@ -112,8 +123,7 @@ frame_index=0
 : >"$STATEFILE" # start with no prior state — first tick just writes everything
 
 while true; do
-  panes="$(tmux list-panes -a -F $'#{window_id}\t#{pane_id}\t#{pane_current_command}\t#{@tab_pulse_state}' 2>/dev/null)"
-  if [ $? -ne 0 ]; then
+  if ! panes="$(tmux list-panes -a -F $'#{window_id}\t#{pane_id}\t#{pane_current_command}\t#{@tab_pulse_state}\t#{@tab_pulse_ts}\t#{@tab_pulse_agents}\t#{@tab_pulse_agents_ts}' 2>/dev/null)"; then
     # tmux server is gone (or unreachable) — nothing left to serve.
     break
   fi
@@ -128,75 +138,51 @@ while true; do
   working_style="$(tab_pulse_working_style)"
   attention_glyph="$(tab_pulse_attention_glyph)"
   attention_style="$(tab_pulse_attention_style)"
+  quota_glyph="$(tab_pulse_quota_glyph)"
+  quota_style="$(tab_pulse_quota_style)"
+  agent_glyph="$(tab_pulse_agent_glyph)"
+  agent_style="$(tab_pulse_agent_style)"
   process_glyph="$(tab_pulse_process_glyph)"
   process_style="$(tab_pulse_process_style)"
   idle_glyph="$(tab_pulse_idle_glyph)"
+  idle_style="$(tab_pulse_idle_style)"
+  claude_version_pattern="$(tab_pulse_claude_version_pattern)"
+  stale_seconds="$(tab_pulse_working_stale_seconds)"
+  agents_stale_seconds="$(tab_pulse_agents_stale_seconds)"
+  now="$(date +%s)"
 
-  # One awk pass does everything: classify each pane, aggregate per window_id
-  # -> max-priority pane (higher wins — 5=claude-working, 4=claude-attention,
-  # 3=process, 2=claude-idle, 1=idle), build that window's fully-styled
-  # glyph, and compare it against the previous tick's snapshot (loaded from
-  # STATEFILE) to decide whether it actually needs writing this time. Also
-  # flags "CLEAR" panes: ones that still carry a Claude @tab_pulse_state but
-  # whose foreground command has reverted to a plain shell — meaning Claude
-  # exited without ever firing SessionEnd (e.g. killed, Ctrl-C'd) and left a
-  # stale state behind. Those get their pane option unset below so they stop
-  # being treated as a Claude pane, and count as idle/process for this tick.
+  # One awk pass does everything: classify each pane, aggregate per window
+  # (quota-error and attention as independent per-window flags checked ahead
+  # of everything else, then the subagent count, then the ordinary per-pane
+  # ladder — working > process > idle — see classify.awk's own header
+  # comment for why quota/attention/agents are NOT just more rungs on that
+  # ladder), build the window's fully-styled glyph, and compare it against
+  # the previous tick's snapshot (loaded from STATEFILE) to decide whether
+  # it actually needs writing this time. Also flags "CLEAR" panes: ones that
+  # still carry a Claude @tab_pulse_state (or just a stale subagent count
+  # with no main state at all) but whose foreground command has reverted to
+  # a plain shell — meaning Claude exited without ever firing SessionEnd
+  # (e.g. killed, Ctrl-C'd) and left something stale behind. Those get their
+  # pane options unset below so they stop being treated as a Claude pane,
+  # and count as idle/process for this tick.
   #
-  # LC_ALL=C is load-bearing here, not cosmetic: macOS's stock /usr/bin/awk
-  # does locale-aware (collation-based) string comparison under en_US.UTF-8,
-  # and its collation tables treat EVERY pair of Braille Patterns characters
-  # (the whole default spinner alphabet) as equal — `"⠴" == "⠦"` prints 1.
-  # That silently broke the change-detection below: the very first working
-  # glyph got written, but every subsequent frame compared "equal" to it and
-  # was never written again, freezing the spinner on its first frame for the
-  # entire turn. Forcing the C locale makes awk compare raw bytes instead.
+  # Logic lives in classify.awk (see that file for why LC_ALL=C below is
+  # load-bearing, not cosmetic) so it can be unit-tested directly — see
+  # test/classify.bats — without a live tmux server or daemon loop.
   aggregated="$(printf '%s\n' "$panes" | LC_ALL=C awk -F $'\t' \
     -v shells="$shells" -v ignores="$ignores" -v detect="$detect" \
     -v working_style="$working_style" -v working_frame="${FRAMES[$frame_index]}" \
     -v attention_glyph="$attention_glyph" -v attention_style="$attention_style" \
+    -v quota_glyph="$quota_glyph" -v quota_style="$quota_style" \
+    -v agent_glyph="$agent_glyph" -v agent_style="$agent_style" \
     -v process_glyph="$process_glyph" -v process_style="$process_style" \
-    -v idle_glyph="$idle_glyph" -v statefile="$STATEFILE" -v statefile_new="$STATEFILE.new" '
-    BEGIN {
-      n = split(shells, sh, " ");  for (i = 1; i <= n; i++) is_shell[sh[i]] = 1
-      m = split(ignores, ig, " "); for (i = 1; i <= m; i++) is_ignore[ig[i]] = 1
-      while ((getline line < statefile) > 0) {
-        split(line, f, "\t")
-        prevglyph[f[1]] = f[2]
-      }
-      close(statefile)
-    }
-    NF < 3 { next }
-    {
-      win = $1; paneid = $2; cmd = $3; state = (NF >= 4 ? $4 : "")
-      if (state != "" && (cmd in is_shell)) {
-        print "CLEAR\t" paneid
-        state = ""
-      }
-      pr = 1
-      if (state != "") {
-        if (state == "working")        pr = 5
-        else if (state == "attention") pr = 4
-        else                           pr = 2   # any other/unknown Claude state = claude-idle
-      } else if (detect == "on" && !(cmd in is_shell) && !(cmd in is_ignore)) {
-        pr = 3
-      }
-      if (!(win in maxpr) || pr > maxpr[win]) maxpr[win] = pr
-    }
-    END {
-      for (w in maxpr) {
-        pr = maxpr[w]
-        if (pr == 5)      { glyph = working_style working_frame "#[default]"; any_working = 1 }
-        else if (pr == 4) glyph = attention_style attention_glyph "#[default]"
-        else if (pr == 3) glyph = process_style process_glyph "#[default]"
-        else              glyph = idle_glyph
-        if (!(w in prevglyph) || prevglyph[w] != glyph) print "WIN\t" w "\t" glyph
-        print w "\t" glyph > statefile_new
-      }
-      close(statefile_new)
-      print "META\t" (any_working ? 1 : 0)
-    }
-  ')"
+    -v idle_glyph="$idle_glyph" -v idle_style="$idle_style" \
+    -v statefile="$STATEFILE" -v statefile_new="$STATEFILE.new" \
+    -v claude_version_pattern="$claude_version_pattern" \
+    -v stale_seconds="$stale_seconds" -v agents_stale_seconds="$agents_stale_seconds" \
+    -v now="$now" \
+    -f "$SCRIPT_DIR/classify.awk"
+  )"
 
   any_working=0
   changed=0
@@ -204,6 +190,9 @@ while true; do
     case "$kind" in
     CLEAR)
       tmux set-option -pu -t "$a" @tab_pulse_state >/dev/null 2>&1
+      tmux set-option -pu -t "$a" @tab_pulse_ts >/dev/null 2>&1
+      tmux set-option -pu -t "$a" @tab_pulse_agents >/dev/null 2>&1
+      tmux set-option -pu -t "$a" @tab_pulse_agents_ts >/dev/null 2>&1
       ;;
     WIN)
       tmux set-option -w -t "$a" @tab_pulse "$b" >/dev/null 2>&1

@@ -6,10 +6,12 @@ It answers one question at a glance, per tab, without switching into it: *is
 anything happening here?*
 
 ```
-myrepo         idle — nothing going on (also: Claude just finished, nothing pending)
+myrepo ○       idle — nothing going on (dim, easy to ignore)
 myrepo ⠹       Claude Code is working (animated spinner)
 myrepo ⚠       Claude Code needs you — a permission prompt or a question (red, alarming)
+myrepo ⚙2      2 Task-tool subagents are actively running in this window
 myrepo ●       a plain process is running (script, dev server, …) — light yellow
+myrepo ⛔       a turn ended via a rate limit or billing/spend-cap error (orange, outranks everything)
 ```
 
 The cell is always reserved — the tab's width never changes as it switches
@@ -26,8 +28,8 @@ another pane, Claude's status wins.
   (`@tab_pulse`). `window-status-format` just reads that option — no
   per-window subprocess, no shelling out from the status line itself.
 - [Claude Code hooks](https://code.claude.com/docs/en/hooks) push state
-  ("working" / "attention" / "idle") onto whichever pane Claude is running
-  in, via `$TMUX_PANE`. This is optional — the plugin works for plain
+  ("working" / "attention" / "idle") onto whichever pane Claude is
+  running in, via `$TMUX_PANE`. This is optional — the plugin works for plain
   processes with zero Claude Code integration. The hook script also pushes an
   immediate update itself the moment a hook fires — showing the correct glyph
   right away — and wakes the daemon (a `SIGUSR1` to its own pid, found via
@@ -36,12 +38,24 @@ another pane, Claude's status wins.
   to be in. Without this, a turn could start and finish before the daemon's
   own poll ever noticed it, or the spinner could sit frozen on its first
   frame for up to `@tab-pulse-idle-interval`.
-- **Red means a genuine ask, not just "a turn ended"**: `Stop` (Claude
-  finishing a response) maps to `idle`, not `attention` — a turn that just
-  completes with nothing further needed goes blank, not red. Only
+- **Subagents get their own signal, independent of the main state**:
+  `SubagentStart`/`SubagentStop` maintain a live count of Task-tool
+  subagents running in a pane. A window with one or more active subagents
+  shows a count (`⚙2` by default) instead of idle/process — even if
+  the MAIN turn already Stopped, since background agent work is real,
+  ongoing activity the main state alone can't see. Never overrides
+  `attention`: a genuine pending question always wins over background
+  busywork.
+- **A turn that ended via an API error gets its own marker, above
+  everything else**: Claude Code's `StopFailure` hook (matchers `rate_limit`
+  and `billing_error`) maps to `quota_error` — a rate limit or a
+  billing/spend-cap hit, not a normal completion. Outranks `attention`
+  itself: a broken turn needing a model switch or a wait is a more urgent
+  signal than a routine pending question.
+- **Red means a genuine ask, not just "a turn ended"**: only
   `Notification`'s `permission_prompt`/`agent_needs_input` matchers — which
   specifically mean Claude is blocked waiting on you for something — turn the
-  marker red. (An earlier version also mapped `Stop` straight to `attention`,
+  marker red. (An earlier version mapped `Stop` straight to `attention`,
   so any pane you hadn't glanced at since its last turn stayed alarmingly red
   indefinitely, regardless of whether anything was actually pending. A later
   version added `idle_prompt` to the same list, which turned out to be just
@@ -94,9 +108,11 @@ marker, register the plugin's hooks into Claude Code's settings:
 ```
 
 This appends entries to `~/.claude/settings.json` (backing up the original
-first) for `SessionStart`, `UserPromptSubmit`, `Stop`, `Notification`, and
-`SessionEnd`. It's safe to re-run — idempotent per event, not just
-all-or-nothing: if you (or something else) later remove just one or two of
+first) for `SessionStart`, `UserPromptSubmit`, `Stop`, `Notification`,
+`SessionEnd`, `SubagentStart`, `SubagentStop`, and `StopFailure`. It's safe
+to re-run — idempotent per event, not just all-or-nothing: if you (or
+something else)
+later remove just one or two of
 these hooks by hand, re-running restores only what's missing rather than
 seeing anything and doing nothing. Without this step, tmux-tab-pulse still
 shows the static process marker for any other running command; it just
@@ -123,14 +139,22 @@ busy-loop the daemon).
 |---|---|---|
 | `@tab-pulse-interval` | `500` | Tick length in ms while anything is in the `working` state (drives spinner animation speed). |
 | `@tab-pulse-idle-interval` | `2000` | Tick length in ms when nothing is working (still needs to catch processes starting/stopping and Claude turns finishing). |
-| `@tab-pulse-spinner` *(load-time only)* | `⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏` | Space-separated animation frames for the `working` state. Read once into the daemon's frame list at startup. |
+| `@tab-pulse-spinner` *(load-time only for the daemon's own animation)* | `⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏` | Space-separated animation frames for the `working` state. Read once into the daemon's frame list at startup — restart it to pick up a change. The hook script's own one-off immediate push (frame 0, as a placeholder until the daemon's next tick takes over) reads it fresh each time, so a mid-session change shows up there first. |
 | `@tab-pulse-working-style` | `#[fg=colour45]` | tmux style prefix applied to the spinner. |
 | `@tab-pulse-attention-glyph` | `⚠` | Glyph shown when Claude genuinely needs you (permission prompt / question). |
 | `@tab-pulse-attention-style` | `#[fg=red,bold]` | Style for the attention glyph. |
+| `@tab-pulse-quota-glyph` | `⛔` | Glyph shown when a turn ended via a rate limit or billing/spend-cap error (`StopFailure`), outranking every other state. |
+| `@tab-pulse-quota-style` | `#[fg=colour208,bold]` (orange, bold) | Style for the quota-error glyph. |
+| `@tab-pulse-agent-glyph` | `⚙` | Glyph prefix shown when one or more Task-tool subagents are running in the window, followed by the live count (e.g. `⚙2`). |
+| `@tab-pulse-agent-style` | `#[fg=colour213]` | Style for the agent-count glyph. |
+| *(no separate option)* | — | The subagent counter's staleness self-heal (a nonzero count reset to 0 after no fresh `SubagentStart`/`SubagentStop`, mirroring `working`'s) deliberately reuses `@tab-pulse-working-stale-seconds` rather than having its own knob — set that one option to change both. |
 | `@tab-pulse-process-glyph` | `●` | Glyph shown for a plain running process (distinct shape from attention's `⚠`). |
 | `@tab-pulse-process-style` | `#[fg=colour229]` (light yellow) | Style for the process glyph. |
-| `@tab-pulse-idle-glyph` | ` ` (space) | What renders in the reserved cell when idle. |
+| `@tab-pulse-idle-glyph` | `○` | What renders in the reserved cell when idle. Set to `' '` (space) to go back to a blank cell. |
+| `@tab-pulse-idle-style` | `#[fg=colour242]` (dim gray) | Style for the idle glyph — muted on purpose, so it stays easy to visually ignore next to the busier states. |
 | `@tab-pulse-process-detection` | `on` | Set to `off` to disable the plain-process marker entirely (Claude-only mode). |
+| `@tab-pulse-working-stale-seconds` | `900` | Seconds a pane may sit in `working` with no fresh push before it's treated as claude-idle instead — self-heals a turn interrupted (Esc/Ctrl-C) before Claude's `Stop` hook could fire, since that hook doesn't run on a user interrupt. `0` disables the check. Never applies to `attention`, which can legitimately wait a long time. |
+| `@tab-pulse-claude-version-pattern` | `^[0-9]+(\.[0-9]+){1,3}$` | ERE matching Claude Code's own `pane_current_command` shape (tmux reports its version string, e.g. `2.1.263`, not `claude`) — lets a pane with no hook-pushed state yet (predates the hooks being installed) still classify as claude-idle instead of the generic process marker. |
 | `@tab-pulse-ignore-commands` | `nvim vim vi less more man htop btop top fzf tig lazygit bat delta` | Space-separated `pane_current_command` values that should *not* count as "a process running" (interactive TUIs). |
 | `@tab-pulse-shells` | `zsh bash sh fish -zsh -bash -sh -fish` | Space-separated commands treated as "just a shell prompt", i.e. never a process. |
 | `@tab-pulse-name-format` *(load-time only)* | `#I:#W` | The window-name portion tmux-tab-pulse builds its format string around. |
@@ -138,17 +162,30 @@ busy-loop the daemon).
 
 ## Precedence
 
-Each pane in a window is classified, and the window shows the
-highest-priority pane's status:
+Each pane in a window is classified. quota-error, attention, and the
+subagent count are each tracked as an independent per-window flag — "does
+ANY pane in this window have this signal" — checked in that order ahead of
+everything else, rather than being just one more rung on a single ladder
+compared per-pane. That distinction matters in a split: a window with one
+pane genuinely working and a SIBLING pane awaiting your input shows the
+attention marker, not the spinner — if these were compared only by each
+pane's own priority number, the working pane's higher number would mask the
+attention pane entirely, which is backwards (an earlier version had exactly
+this bug). Only once none of quota-error/attention/agents apply does the
+ordinary per-pane ladder decide the glyph:
 
 ```
-claude-working > claude-attention > process > claude-idle > idle
+claude-working > process > claude-idle > idle
 ```
 
-A working or awaiting-you Claude pane always wins over a sibling process pane.
-A Claude pane that's merely idle, though, yields to a genuinely running
-process in another pane — so a dev server in a split still surfaces instead
-of being masked by a quiet Claude prompt.
+A working Claude pane always wins over a sibling process pane. A Claude
+pane that's merely idle, though, yields to a genuinely running process in
+another pane — so a dev server in a split still surfaces instead of being
+masked by a quiet Claude prompt.
+
+Running subagents are tracked separately from this ladder entirely (summed
+across every pane in the window) and override the glyph choice above — except
+`attention`, which always wins regardless of subagent activity.
 
 ## Known limitations
 
